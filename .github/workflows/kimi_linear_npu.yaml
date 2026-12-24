@@ -48,7 +48,7 @@ jobs:
             -e PYPTO_DRIVER_VERSION_FILE=/run/pypto-driver-version.info \
             -e ASCEND_VISIBLE_DEVICES="$TASK_DEVICE" \
             "$PYPTO_IMAGE" \
-            -c 'set -eo pipefail; pypto-doctor; python "$PYPTO_SRC/examples/basics/01_hello_world.py"'
+            -c 'set -eo pipefail; pypto-doctor; python "$PYPTO_SRC/examples/beginner/01_hello_world.py"'
           EOS
           chmod +x "$script"
 
