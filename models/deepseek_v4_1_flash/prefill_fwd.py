@@ -84,7 +84,7 @@ from lm_head import clear_lm_head_signals, lm_head_after
 from sample import SAMPLING_EPS, sample
 from mega_moe import MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS, workspace_layout
 from prefill_moe import N_LOCAL_EXPERTS as LOCAL_EXPERTS
-from prefill_moe import local_active_rows, prefill_moe, replay_moe_rows
+from prefill_moe import local_active_rows, prefill_moe, stage_moe_rows
 from compressor import STATE_WIDTH
 from o_proj import retire_prefill_signals
 from qkv_proj_rope import PREFILL_QKV_M_TILE
@@ -874,13 +874,16 @@ def prefill_fwd(
     c1a_keys = pl.create_tensor([index_rows, INDEX_DIM // 2], dtype=pl.UINT8)
     c1a_key_scales = pl.create_tensor([4 * index_rows, 2], dtype=pl.UINT8)
     sparse_metadata, compact_lens = allocate_reindex_metadata(local_decoder_active)
-    replay_rows_ep = replay_moe_rows(counts)
+    # A partial encoder chunk can be just as short as decoder replay.
+    # Keep the workspace capacity fixed and agree on one schedule per EP group.
+    encoder_rows_ep = stage_moe_rows(counts, 0)
+    replay_rows_ep = stage_moe_rows(counts, 1)
     for layer in pl.range(N_LAYERS):
         prev_ready = pl.system.task_invalid()
         stage = layer // 20
         active = encoder_count
         local_active = local_encoder_active
-        moe_rows = pl.cast(LOCAL_CAPACITY, pl.INT32)
+        moe_rows = encoder_rows_ep
         if stage == 1:
             active = decoder_count
             local_active = local_decoder_active
@@ -1103,10 +1106,16 @@ def prefill_fwd(
                 # The all-cluster MoE launch must leave room for the peer CP tap to publish.
                 prev_ready = cp_tap_ready
                 restored_residual = pl.reshape(restored_hc, [CAPACITY, HC_DIM])
-                hc_capture(restored_residual, dspark_target_hidden, active, target_column)
+                hc_capture(
+                    restored_residual, dspark_target_hidden, active, target_column,
+                    pl.tensor.dim(restored_residual, 0), False,
+                )
             else:
                 local_residual = pl.reshape(attn_residual, [CAPACITY, HC_DIM])
-                hc_capture(local_residual, dspark_target_hidden, active, target_column)
+                hc_capture(
+                    local_residual, dspark_target_hidden, active, target_column,
+                    pl.tensor.dim(local_residual, 0), False,
+                )
 
         with pl.scope():
             attention_restore = identity_rows
@@ -2524,6 +2533,7 @@ def prefill_forward_ring_heap(specs):
     # The forward reshapes two 64-row cache units into each logical C1A page.
     c1a_width = prefill_max_row_keys(by_name, "c1a_index_block_table", page_rows=BLOCK_SIZE)
     c2a_width = prefill_max_row_keys(by_name, "c2a_index_block_table")
+    requests = by_name["c2a_index_block_table"].shape[-2]
     # Retain both HC residuals, local hidden and outputs, global KV hidden and selection metadata.
     window = by_name["window_indices"].shape[-1]
     hidden = heap_align((local * (3 + 2 * HC_MULT) + CAPACITY) * D * 2)
@@ -2549,7 +2559,7 @@ def prefill_forward_ring_heap(specs):
     for encoder, decoder in by_name["counts"].init_value[::CP_SIZE].tolist():
         enc = prefill_local_tokens(encoder)
         dec = prefill_local_tokens(decoder)
-        c2a = c2a_full_workspace(local, CAPACITY, encoder, enc, keys, c2a_width)
+        c2a = c2a_full_workspace(local, CAPACITY, encoder, enc, keys, c2a_width, requests)
         swa_reuse = prefill_attention_peak(local, local, encoder, full_rows=enc)
 
         # Layer 20 publishes all encoder rows before C1A attends to the replay suffix.
@@ -2617,6 +2627,10 @@ if __name__ == "__main__":
         # Exercise both a full request and a bounded suffix in the default forward check.
         args.replay_lens = [[CAPACITY], [CAPACITY // 4]]
     specs = build_tensor_specs(args, dspark=True, max_seq_len=max_seq_len)
+    if _bench_enabled():
+        # Replay uses a fixed embedding table and reads the hidden taps only after the last run.
+        for name in ("embedding_weight", "dspark_target_hidden"):
+            specs[DSPARK_PREFILL_TENSORS.index(name)].resident = "stacked"
     heap = prefill_forward_ring_heap(specs)
     config = dict(
         backend_type=args.backend_type, execution_mode=args.execution_mode,
