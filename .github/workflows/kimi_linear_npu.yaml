@@ -1,0 +1,93 @@
+name: Kimi Linear NPU
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  health_check:
+    runs-on: [self-hosted, Linux, ARM64, kimi-linear-npu]
+    timeout-minutes: 10
+    env:
+      KIMI_RUN_MARKER: kimi-health-check-${{ github.run_id }}-${{ github.run_attempt }}
+
+    steps:
+      - name: Runner and tool basics
+        run: |
+          hostname
+          id
+          uname -m
+          command -v task-submit
+          command -v docker
+          task-submit --help
+
+      - name: npu-smi under task-submit
+        run: |
+          task-submit --device auto --device-num 1 \
+            --timeout 180 --max-time 30 \
+            --run "echo \"TASK_DEVICE=\$TASK_DEVICE\"; hostname; npu-smi info # ${KIMI_RUN_MARKER}"
+
+      - name: Write container health check script
+        run: |
+          script="$RUNNER_TEMP/kimi-doctor-${KIMI_RUN_MARKER}.sh"
+          cat > "$script" <<'EOS'
+          #!/bin/bash
+          set -eo pipefail
+          : "${KIMI_RUN_MARKER:?KIMI_RUN_MARKER is not set}"
+          : "${PYPTO_IMAGE:?PYPTO_IMAGE is not set}"
+          cname="kimi-doctor-${KIMI_RUN_MARKER}"
+          trap 'docker rm -f "$cname" >/dev/null 2>&1 || true' EXIT
+
+          docker run --rm --name "$cname" \
+            --label "org.pypto.kimi.run=${KIMI_RUN_MARKER}" \
+            --runtime=ascend \
+            --shm-size=16g \
+            --mount type=bind,src=/usr/local/Ascend/driver/version.info,dst=/run/pypto-driver-version.info,readonly \
+            -e PYPTO_DRIVER_VERSION_FILE=/run/pypto-driver-version.info \
+            -e ASCEND_VISIBLE_DEVICES="$TASK_DEVICE" \
+            "$PYPTO_IMAGE" \
+            -c 'set -eo pipefail; pypto-doctor; python "$PYPTO_SRC/examples/basics/01_hello_world.py"'
+          EOS
+          chmod +x "$script"
+
+      - name: pypto-doctor in dev container under task-submit
+        env:
+          PYPTO_IMAGE: swr.cn-east-3.myhuaweicloud.com/cloud-pypto/pypto-dev:a3-dist
+        run: |
+          task-submit --device auto --device-num 1 \
+            --timeout 3600 --max-time 900 \
+            --env PYPTO_IMAGE \
+            --env KIMI_RUN_MARKER \
+            --run "$RUNNER_TEMP/kimi-doctor-${KIMI_RUN_MARKER}.sh"
+
+      - name: Clean up orphaned tasks and container
+        if: always()
+        run: |
+          set -uo pipefail
+
+          echo "cleanup marker: ${KIMI_RUN_MARKER}"
+
+          # 1. Осиротевшие задачи task-submit этого запуска.
+          #    --find ищет подстроку в сохранённой команде --run;
+          #    маркер есть и в шаге npu-smi, и в пути скрипта шага с doctor.
+          if ids=$(task-submit --find "${KIMI_RUN_MARKER}"); then
+            while read -r tid; do
+              [ -n "$tid" ] || continue
+              echo "killing orphaned task $tid"
+              task-submit --kill "$tid" || echo "::warning::failed to kill task $tid"
+            done <<< "$ids"
+          else
+            echo "::warning::task-submit --find failed; orphaned tasks may remain"
+          fi
+
+          # 2. Контейнер, если задача была убита до срабатывания trap.
+          for cid in $(docker ps -aq --filter "label=org.pypto.kimi.run=${KIMI_RUN_MARKER}"); do
+            [ -n "$cid" ] || continue
+            echo "removing leftover container $cid"
+            docker rm -f "$cid" || echo "::warning::failed to remove container $cid"
+          done
+
+          # 3. Временный скрипт.
+          rm -f "$RUNNER_TEMP/kimi-doctor-${KIMI_RUN_MARKER}.sh"
